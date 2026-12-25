@@ -1,0 +1,186 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>WebRTC Relay-Only (TURN) DataChannel Test</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; }
+    textarea { width: 100%; height: 115px; font-family: monospace; font-size: 12px; }
+    #log { border: 1px solid #ccc; padding: 0.75rem; height: 240px; overflow-y: auto; margin-top: 1rem; white-space: pre-wrap; font-family: monospace; font-size: 12px; }
+    button { margin: 0.25rem 0.25rem 0.25rem 0; padding: 0.45rem 0.8rem; cursor: pointer; }
+    input[type="text"] { width: 65%; padding: 0.45rem; }
+    .hint { color: #555; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <h2>WebRTC DataChannel Test (Forced Relay / TURN Only)</h2>
+  <p class="hint">
+    <code>iceTransportPolicy: "relay"</code> is active. Only <code>typ relay</code> candidates from <code>coturn</code> on port 3478 (IPv6) are used.
+  </p>
+
+  <div>
+    <button id="createOffer">1. Create Offer (Peer A)</button>
+    <button id="createAnswer">2. Create Answer (Peer B)</button>
+    <button id="applyRemote">3. Apply Remote SDP</button>
+    <button id="resetBtn" type="button">Reset Connection</button>
+  </div>
+
+  <p><strong>Local SDP (copy after ICE gathering completes):</strong></p>
+  <textarea id="localSdp" readonly></textarea>
+
+  <p><strong>Remote SDP (paste here, then click "2. Create Answer" on B or "3. Apply Remote SDP" on A):</strong></p>
+  <textarea id="remoteSdp"></textarea>
+
+  <p><strong>Chat Message:</strong></p>
+  <input id="msgInput" type="text" placeholder="Type a message..." />
+  <button id="sendBtn" disabled>Send</button>
+
+  <div id="log"></div>
+
+  <script>
+    const rtcConfig = {
+      iceTransportPolicy: "relay",
+      iceServers: [
+        {
+          urls: [
+            "turn:[2403:a080:410:e21:d99e:20ed:69d8:403d]:3478"
+          ]
+        }
+      ]
+    };
+
+    const logEl = document.getElementById("log");
+    const localSdpEl = document.getElementById("localSdp");
+    const remoteSdpEl = document.getElementById("remoteSdp");
+    const msgInput = document.getElementById("msgInput");
+    const sendBtn = document.getElementById("sendBtn");
+    const t0 = performance.now();
+
+    let pc = null;
+    let dc = null;
+
+    function formatStamp() {
+      const now = new Date();
+      const hh = String(now.getHours()).padStart(2, "0");
+      const mm = String(now.getMinutes()).padStart(2, "0");
+      const ss = String(now.getSeconds()).padStart(2, "0");
+      const ms = String(now.getMilliseconds()).padStart(3, "0");
+      const elapsed = Math.round(performance.now() - t0);
+      return `[${hh}:${mm}:${ss}.${ms} +${elapsed}ms]`;
+    }
+
+    function log(line) {
+      logEl.textContent += `${formatStamp()} ${line}\n`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function bindDataChannel(channel) {
+      dc = channel;
+      dc.onopen = () => {
+        log("[DataChannel] OPEN — you can chat now.");
+        sendBtn.disabled = false;
+      };
+      dc.onclose = () => {
+        log("[DataChannel] CLOSED.");
+        sendBtn.disabled = true;
+      };
+      dc.onerror = (err) => {
+        log("[DataChannel] ERROR: " + (err.error?.message || err.message || "unknown"));
+      };
+      dc.onmessage = (event) => {
+        log("[Peer]: " + event.data);
+      };
+    }
+
+    function initPeerConnection() {
+      if (pc) {
+        pc.close();
+      }
+      dc = null;
+      sendBtn.disabled = true;
+      localSdpEl.value = "";
+
+      pc = new RTCPeerConnection(rtcConfig);
+
+      pc.ondatachannel = (event) => {
+        log("[PeerConnection] Received remote DataChannel.");
+        bindDataChannel(event.channel);
+      };
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate) {
+          const c = event.candidate;
+          log(`[ICE] (${c.type || "unknown"}) ${c.candidate}`);
+        } else {
+          localSdpEl.value = JSON.stringify(pc.localDescription);
+          log("[ICE] Gathering complete. Local SDP ready.");
+        }
+      };
+
+      pc.onicecandidateerror = (event) => {
+        log(`[ICEError] code=${event.errorCode} url=${event.url} text=${event.errorText}`);
+      };
+
+      pc.onicegatheringstatechange = () => {
+        log("[ICEGatheringState] " + pc.iceGatheringState);
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        log("[ICEConnectionState] " + pc.iceConnectionState);
+      };
+
+      pc.onconnectionstatechange = () => {
+        log("[ConnectionState] " + pc.connectionState);
+      };
+    }
+
+    document.getElementById("createOffer").onclick = async () => {
+      initPeerConnection();
+      const channel = pc.createDataChannel("chat");
+      bindDataChannel(channel);
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      log("[SDP] Local offer created; gathering relay ICE candidates...");
+    };
+
+    document.getElementById("createAnswer").onclick = async () => {
+      initPeerConnection();
+      const remote = JSON.parse(remoteSdpEl.value.trim());
+      await pc.setRemoteDescription(remote);
+      log("[SDP] Remote offer applied; creating answer...");
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+    };
+
+    document.getElementById("applyRemote").onclick = async () => {
+      if (!pc) {
+        log("[SDP] Error: No active RTCPeerConnection yet. Click Create Offer first.");
+        return;
+      }
+      const remote = JSON.parse(remoteSdpEl.value.trim());
+      await pc.setRemoteDescription(remote);
+      log("[SDP] Remote description applied.");
+    };
+
+    document.getElementById("resetBtn").onclick = () => {
+      initPeerConnection();
+      log("[Reset] Fresh RTCPeerConnection initialized.");
+    };
+
+    function sendMessage() {
+      const text = msgInput.value.trim();
+      if (!text || !dc || dc.readyState !== "open") return;
+      dc.send(text);
+      log("[Me]: " + text);
+      msgInput.value = "";
+    }
+
+    sendBtn.onclick = sendMessage;
+    msgInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") sendMessage();
+    });
+
+    initPeerConnection();
+  </script>
+</body>
+</html>
